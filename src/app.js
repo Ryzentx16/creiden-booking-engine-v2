@@ -1,0 +1,17 @@
+import express from 'express';
+import { globalErrorFilter } from './shared/globalError.filter.js';
+
+const app = express();
+app.use(express.json());
+
+app.get('/health', (req, res) => res.status(200).json({ status: 'ok' }));
+
+// Unknown routes get the same error shape as everything else.
+app.use((req, res) => {
+  res.status(404).json({ error: { code: 'not_found', message: `No route for ${req.method} ${req.path}` } });
+});
+
+// Express 5 passes errors thrown by async controllers here, so controllers don't need try/catch.
+app.use(globalErrorFilter);
+
+export default app;

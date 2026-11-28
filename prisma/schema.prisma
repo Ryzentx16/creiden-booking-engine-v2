@@ -1,0 +1,56 @@
+// Database schema for the booking engine.
+// Some rules can't be written in Prisma's schema language (a partial unique index and CHECK constraints),
+// so they were added by hand to prisma/migrations/*_init/migration.sql.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Member {
+  id                  String    @id
+  name                String
+  // Kept as the ISO 8601 string the client sent, so it is returned exactly as received.
+  membershipExpiresAt String    @map("membership_expires_at")
+  bookings            Booking[]
+
+  @@map("members")
+}
+
+model GymClass {
+  id       String    @id
+  name     String
+  capacity Int
+  startsAt String    @map("starts_at")
+  bookings Booking[]
+
+  @@map("classes")
+}
+
+model Booking {
+  // seq only goes up: it records the order in which we accepted requests,
+  // so "first come, first served" on the waitlist is simply ORDER BY seq.
+  seq       Int      @id @default(autoincrement())
+  bookingId String   @unique @map("booking_id")
+  classId   String   @map("class_id")
+  memberId  String   @map("member_id")
+  // booked | waitlisted | cancelled | skipped (enforced by a CHECK constraint in the migration)
+  status    String
+  gymClass  GymClass @relation(fields: [classId], references: [id], onDelete: Cascade)
+  member    Member   @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@index([classId, status, seq])
+  @@map("bookings")
+}
+
+// The saved response for every Idempotency-Key we have already handled.
+model IdempotencyKey {
+  key          String @id
+  responseBody String @map("response_body")
+
+  @@map("idempotency_keys")
+}

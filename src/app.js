@@ -1,6 +1,7 @@
 import express from 'express';
 import memberRoutes from './presentation/routes/member.route.js';
 import classRoutes from './presentation/routes/class.route.js';
+import bookingRoutes from './presentation/routes/booking.route.js';
 import { globalErrorFilter } from './shared/globalError.filter.js';
 
 const app = express();
@@ -10,6 +11,7 @@ app.get('/health', (req, res) => res.status(200).json({ status: 'ok' }));
 
 app.use(memberRoutes);
 app.use(classRoutes);
+app.use(bookingRoutes);
 
 // Unknown routes get the same error shape as everything else.
 app.use((req, res) => {

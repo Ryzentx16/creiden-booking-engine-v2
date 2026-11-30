@@ -1,4 +1,5 @@
 import express from 'express';
+import adminRoutes from './presentation/routes/admin.route.js';
 import memberRoutes from './presentation/routes/member.route.js';
 import classRoutes from './presentation/routes/class.route.js';
 import bookingRoutes from './presentation/routes/booking.route.js';
@@ -9,6 +10,7 @@ app.use(express.json());
 
 app.get('/health', (req, res) => res.status(200).json({ status: 'ok' }));
 
+app.use(adminRoutes);
 app.use(memberRoutes);
 app.use(classRoutes);
 app.use(bookingRoutes);

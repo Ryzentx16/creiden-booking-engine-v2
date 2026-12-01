@@ -1,153 +1,150 @@
-# Creiden Booking Engine (CS track)
+# PulseGym — The Booking Engine
 
-A booking API for gym classes. Fixed-capacity classes, a first-come-first-served waitlist with automatic promotion,
-double-tap protection with `Idempotency-Key`, and all-or-nothing updates. It never overbooks, even when hundreds of
-requests fight for the last seat.
+**Creiden Tech Challenge | Computer Science Track**
 
-**Stack:** Node.js 22, Express 5, Prisma ORM with SQLite, Docker.
+**Technology Stack:** JavaScript · Node.js 22 · Express 5 · Prisma 6.19.3 · SQLite · Docker
 
-## Run it
+## 1. Software Architecture & Design Philosophy
+
+I approached this challenge with three primary objectives: correctness, maintainability, and simplicity. My architectural decisions were guided by Separation of Concerns, SOLID principles, DRY, and KISS, applying abstraction where it provides tangible value rather than introducing unnecessary complexity.
+
+The application follows a three-layer architecture:
+
+- **Presentation Layer:** Routes, controllers, and validators are separated intentionally. Route definitions provide a clear overview of the API without exposing implementation details, while controllers remain lightweight and responsible for HTTP request handling, service invocation, and response generation.
+- **Service Layer:** Encapsulates business rules, workflow orchestration, and transaction boundaries. Services interact with repositories rather than directly executing database queries.
+- **Repository Layer:** Centralizes persistence operations behind a dedicated abstraction, reducing coupling to Prisma and limiting the impact of future ORM or database changes.
+
+Shared utilities, custom exceptions, and database infrastructure support these layers without mixing their responsibilities.
+
+### Validation Strategy
+
+I deliberately distinguished between two categories of validation:
+
+- **Structural Validation:** Dedicated validator classes verify request structure, required fields, data types, non-empty values, timestamps, and basic input constraints before invoking business logic.
+- **Business Rule Validation:** Services evaluate domain-specific conditions such as membership eligibility, booking duplication, class capacity, and permissible booking state transitions.
+
+Structural validators inherit reusable validation methods from a common `ValidatorBase` class. Validation occurs during construction, meaning an invalid request prevents successful validator instantiation and raises a specific exception immediately.
+
+This approach eliminates repetitive validation logic, keeps controllers focused, and prevents malformed input from reaching the business layer. I implemented these validators without external validation libraries because the requirements did not justify an additional dependency.
+
+### Centralized Error Handling
+
+Rather than scattering error responses and repetitive try/catch blocks throughout the application, I implemented a centralized exception-handling strategy using custom error hierarchies and a global Express error-handling middleware, conceptually similar to a global exception filter.
+
+Specific validation and business exceptions inherit from their corresponding base error classes. The global handler uses `instanceof` to identify exception categories and translate them into appropriate HTTP status codes and a consistent API error-response structure.
+
+This separates error detection from error presentation, centralizes HTTP error mapping, and allows new exception types to be introduced without duplicating response-handling logic across controllers.
+
+## 2. Database Selection & Data Integrity
+
+Although I have previous experience with PostgreSQL and MongoDB, I deliberately selected SQLite for its lightweight footprint, minimal infrastructure requirements, and suitability for the challenge's deployment scope.
+
+SQLite is commonly associated with embedded, mobile, and desktop applications, but it is also a viable choice for appropriately scoped server-side systems. Its single-writer architecture influenced my concurrency strategy.
+
+The database consists of four core models: `Member`, `GymClass`, `Booking`, and `IdempotencyKey`.
+
+Application-level validation is reinforced by database-level integrity mechanisms, including foreign keys, CHECK constraints, and a partial unique index preventing multiple active bookings for the same member and class.
+
+## 3. Concurrency Control & Engineering Trade-offs
+
+The central challenge is not simply processing simultaneous requests; it is preserving business invariants when multiple requests compete for the same limited resource.
+
+### Pessimistic vs. Optimistic Concurrency
+
+I evaluated both concurrency-control strategies before selecting the implementation.
+
+**Pessimistic concurrency control** is particularly suitable for high-contention reservation systems, where multiple transactions frequently compete for the same resource. In PostgreSQL, a transaction can acquire a row-level lock using `SELECT ... FOR UPDATE` before evaluating capacity and creating a reservation.
+
+I have previously implemented this approach in a flash-sale reservation system, where inventory availability was checked and updated within a locked transaction.
+
+**Optimistic concurrency control**, by contrast, allows concurrent operations to proceed and detects conflicts before committing changes, typically through version checks or conditional atomic updates. It can provide greater concurrency under low contention without holding explicit row locks throughout the workflow.
+
+However, when hundreds of requests compete for the same remaining seat, optimistic concurrency may introduce repeated conflicts, transaction retries, additional database operations, and unpredictable response latency.
+
+Both strategies can preserve correctness when implemented properly. The decision depends on contention patterns, database capabilities, and operational requirements.
+
+### Selected Strategy: Application-Level Serialization
+
+Since SQLite does not provide PostgreSQL-style row-level locking, I implemented an application-level transaction queue using Promise chaining, combined with Prisma interactive transactions and a single database connection.
+
+Each transaction begins only after its predecessor commits or rolls back. Consequently, the capacity check and booking creation cannot interleave with another queued transaction.
+
+This provides pessimistic-style coordination at the application level without claiming database-level pessimistic locking.
+
+The queue also handles rejected transactions without becoming permanently blocked. Transaction failures propagate to the corresponding request, while subsequent queued operations remain executable.
+
+Read operations pass through the same transaction mechanism to maintain consistent views of booking counts, booked members, and waitlist positions.
+
+SQLite's WAL mode is enabled, while the connection pool is restricted to one connection to avoid unnecessary competition between database transactions.
+
+### Why Automatic Fallback Retries Were Not Introduced
+
+I deliberately avoided implementing an unconditional transaction-retry mechanism.
+
+If a failed transaction is retried repeatedly while retaining its position at the head of the queue, every subsequent request may be delayed. Alternatively, immediately re-enqueuing failed operations introduces additional scheduling and ordering considerations.
+
+Because the selected strategy prevents normal application-level transaction contention, optimistic conflict retries are not required for the expected booking workflow.
+
+A production-grade retry policy would need to distinguish transient infrastructure failures from permanent business errors and incorporate bounded attempts, exponential backoff, request deadlines, and queue-capacity limits.
+
+For this challenge, I prioritized predictable execution, transactional consistency, and failure isolation over speculative recovery complexity.
+
+## 4. Booking Lifecycle & Consistency
+
+- **FIFO Waitlist:** An auto-incrementing sequence establishes deterministic ordering. Waitlist positions are calculated dynamically rather than persisted, eliminating manual renumbering and position inconsistencies.
+- **Atomic Cancellation and Promotion:** Cancelling a confirmed booking promotes the earliest eligible waitlisted member within the same transaction. Expired memberships are marked as skipped, while cancelling a waitlisted booking does not trigger promotion.
+- **Persistent Idempotency:** The idempotency key and original response are stored atomically with booking creation. Repeated requests using the same key return the original response without creating additional bookings.
+- **Booking History:** Cancelled and skipped bookings remain recorded rather than being deleted, preserving booking lifecycle information.
+
+## 5. Testing & Verification
+
+I validated the implementation through automated integration tests, dedicated concurrency stress tests, and the official challenge verification script.
+
+| Verification | Result |
+|---|---|
+| Official `check.py` | **19/19 passed** |
+| Automated integration tests | **10/10 passed** |
+| 200 concurrent requests competing for 3 seats | 3 booked, 197 waitlisted |
+| 491 concurrent requests competing for the last seat | 1 booked, 490 waitlisted |
+| 100 concurrent requests with the same idempotency key | 1 creation, 99 replays |
+| Concurrent bookings and cancellations | All consistency checks passed |
+| FIFO ordering and expired membership handling | Passed |
+| Local and Docker stress testing | Passed |
+
+Integration tests use Node.js's native testing framework and isolated temporary SQLite databases initialized through actual database migrations.
+
+Stress tests verify capacity constraints, booking uniqueness, contiguous waitlist positions, idempotency, and the absence of available seats while eligible bookings remain waitlisted.
+
+### Running the Application
 
 ```bash
 docker compose up --build
 ```
 
-The API is at `http://localhost:8080`. Check it with `curl http://localhost:8080/health`.
-The container creates the database tables on start (`prisma migrate deploy`).
-
-Without Docker (Node 20.19 or newer):
+The API runs on `http://localhost:8080`. Docker provides reproducible execution, automatic migration deployment, and health monitoring.
 
 ```bash
-cp .env.example .env
-npm install          # also generates the Prisma client
-npm run db:migrate   # creates data/booking.db
-npm start
+npm test
+npm run race
 ```
 
-## Design
+The stress-test script resets application data and should therefore be executed against a dedicated testing environment.
 
-A layered architecture, organised **by use case**: every endpoint has its own controller and service file, so the
-folder tree is a list of what the API can do.
+## 6. Limitations & Future Improvements
 
-```
-prisma/
-  schema.prisma              the four tables as Prisma models
-  migrations/                SQL that creates them (generated by Prisma, plus a few rules added by hand)
-src/
-  server.js                  starts the HTTP server on PORT (default 8080)
-  app.js                     mounts the routes, 404 fallback, global error filter
-  presentation/
-    routes/                  admin, member, class and booking routes: URL -> controller
-    controllers/             one per use case: read the request, validate, call the service, send the response
-    validators/              one per use case, built on validator.base.js: checks the request shape
-  services/                  one per use case: the business rules (createBooking, cancelBooking, ...)
-  infrastructure/
-    database.js              the Prisma client and transaction(): the race-condition protection
-    repositories/            all database access, through Prisma (member, class, booking, idempotencyKey)
-  shared/
-    errors/                  ControllerError (always 400) and ServiceError subclasses (404 / 403 / 409)
-    globalError.filter.js    turns every error into { "error": { "code", "message" } }
-```
+The current transaction queue is intentionally scoped to a single Node.js process. It provides deterministic transaction ordering at the expense of parallel database execution and does not independently coordinate multiple application instances.
 
-A request flows down the layers: route → controller → validator → service → repository → Prisma.
-For example `POST /classes/{id}/bookings` goes through `booking.route.js` → `createBooking.controller.js` →
-`createBooking.validator.js` → `createBooking.service.js` → `booking.repo.js` and friends.
+Potential operational improvements include bounded queue capacity, selective retries for transient failures, request deadlines, persistent Docker volumes, idempotency-key expiration, request-payload fingerprinting, structured logging, and performance monitoring.
 
-- **Validators** check the request's shape (required strings, ISO 8601 timestamps, capacity ≥ 1) and throw a
-  `ControllerError`, which always becomes `400 invalid_request`.
-- **Services** check the business rules (class exists, membership active, not already booked ...) and throw named
-  errors such as `MembershipInactiveError`. The global error filter picks the status from the error's base class
-  (`NotFoundError` 404, `ForbiddenError` 403, `ConflictError` 409), so services know nothing about HTTP.
-- **Repositories** are the only code that talks to the database. Every function accepts the transaction client, so a
-  service can run several repository calls in one transaction. There is no SQL in the application code.
+More extensive semantic validation and localized error messages could also be introduced as application requirements evolve.
 
-Four tables: `members`, `classes`, `bookings` and `idempotency_keys`.
+## 7. AI Usage Disclosure
 
-- Every booking row has a `seq` number that only goes up. It records the order in which requests were accepted, so the
-  waitlist is simply "waitlisted rows of this class, ordered by `seq`".
-- **Waitlist positions are calculated, never stored.** A position is "how many waitlisted entries in this class came
-  at or before me". So after a cancel or a skip, positions are still 1, 2, 3 … with no gaps or duplicates, and there is
-  nothing to renumber.
-- A booking's status is `booked`, `waitlisted`, `cancelled` or `skipped`. Nothing is ever deleted (except by
-  `/admin/reset`), so `GET /bookings/{id}` always works.
+I used AI tools to accelerate development while retaining ownership of architectural decisions and technical evaluation.
 
-## How race conditions are prevented
+- **Claude:** Assisted with syntax, technical research, comparison of implementation alternatives, and standardized Git commit messages and pull-request descriptions. It also assisted in writing automated tests based on the foundational test structure I established, particularly where my experience with testing syntax was limited.
+- **ChatGPT:** Assisted in organizing, structuring, and refining this README based on the architectural decisions, implementation details, technical explanations, and verification results I provided.
 
-Prisma is asynchronous: while one request waits for the database, Node starts handling the next one. Left alone, two
-booking requests could both read "1 seat left" before either of them writes, and the class would be overbooked.
+AI was used as a development and documentation aid, while the engineering decisions were evaluated according to the requirements and constraints of the challenge.
 
-So every service runs its database work through **`transaction()` in `src/infrastructure/database.js`**:
-
-1. **One queue.** Transactions run one at a time: the next one starts only after the previous one has committed or
-   rolled back. "Count booked seats, then insert a booking" can never interleave with another request.
-2. **`prisma.$transaction()`.** Each one is all or nothing: if anything throws, every write in it is rolled back.
-3. **One database connection.** SQLite allows only one writer anyway. With several connections, concurrent
-   transactions block each other on SQLite's lock until they time out. I measured 293 of 300 reads failing under mixed
-   load before this change, and none after.
-
-Reads (`GET /classes/{id}`, `GET /bookings/{id}`) use the same queue, so the numbers they return always agree with each
-other (e.g. a member is never both booked and on the waitlist). Each transaction takes a few milliseconds, so 500
-requests for the last seat are handled one after another in a few seconds: the first gets the seat, and the rest see a
-full class and join the waitlist in the order they arrived.
-
-The same applies to the other rules:
-
-- **Idempotency:** the key lookup, the booking insert and saving the response under the key all happen in the same
-  transaction. A second request with the same key, even one sent at the same moment, waits its turn, finds the saved
-  key, and gets the same body back with `200`.
-- **All or nothing:** if anything throws halfway (validation, a constraint, a bug), SQLite rolls back the whole
-  transaction. A cancel and its promotion are one transaction, so a seat can never be freed without being handed on.
-- **Safety net:** a unique index on `(class_id, member_id)` for active rows means the database itself refuses a second
-  active entry for the same member in the same class, and `capacity >= 1` and the allowed statuses are `CHECK`
-  constraints. Prisma's schema language can't express these, so they were added by hand to the migration SQL.
-
-Promotion on cancel: when a **booked** seat is cancelled, walk the waitlist in order. A member whose membership has
-expired is marked `skipped`, then we move on to the next one. The first active member gets `booked`, and that id is
-returned as `promoted_booking_id` (or `null` if nobody is eligible). Cancelling a waitlist entry frees no seat, so
-nobody is promoted.
-
-## Edge cases and decisions
-
-- **Error responses are not saved under an idempotency key.** If a booking fails (for example 403 because the
-  membership expired), the client can renew and retry with the same key. Only successful bookings are replayed.
-- **Same key, different body:** the original response is returned. The key identifies the action, so the first one wins.
-- **A cancelled or skipped booking** cannot be cancelled again: `409 already_cancelled`.
-- **Re-booking after cancelling** is allowed. Only an active (`booked` or `waitlisted`) entry blocks a new one.
-- **Expired members on the waitlist** are only checked when a seat opens, as the spec says. They keep their place
-  until then, which also means a member who renews in time doesn't lose it.
-- **Membership is active** when `membership_expires_at` is later than the current time.
-- **Validation:** required strings must be non-empty, timestamps must be ISO 8601, `capacity` must be an integer ≥ 1,
-  malformed JSON returns `400 invalid_request`. Unknown routes return `404` in the same error shape.
-- **Duplicate ids** for members and classes: the "does it exist?" check and the insert run in one queued
-  transaction, so two concurrent creates of the same id give one `201` and one `409`. The primary key is the safety net.
-- **Timestamps are stored as the strings the client sent**, so `membership_expires_at` and `starts_at` come back exactly
-  as received.
-
-## Tests
-
-| What | How |
-| --- | --- |
-| Unit and API tests (rules, errors, waitlist, promotion, skip, idempotency, 200 parallel bookings, 50 parallel double-taps). Each run uses a fresh temporary database built with the real migration | `npm test` |
-| Stress test against the running server: 491 members race for the last seat, 100 identical double-taps, bookings and cancels mixed together, then every class is checked | `npm run race` (with the server running) |
-| Manual walkthrough in Postman: 26 requests with built-in checks | Import `postman/creiden-booking-engine.postman_collection.json` and run the collection |
-| Organisers' check script | `python3 check.py` from the starter pack |
-
-## What I would improve with more time
-
-- **Scaling past one process.** The in-process queue works for one Node process, which handles a few hundred bookings
-  a second, but it can't coordinate several servers. For that I would move to PostgreSQL and let the database do the
-  locking: lock the class row inside each booking or cancel transaction (or use Serializable transactions and retry on
-  conflict), and drop the queue.
-- **Faster commits.** Setting SQLite's `synchronous = NORMAL` (safe with WAL) cut the race test time by about 25% in my
-  measurements. I left it out because Prisma can only set it with a raw SQL statement.
-- Expire idempotency keys after a day or so, so the table doesn't grow forever.
-- Return `422` when a key is reused with a different body, instead of replaying the first response.
-- Pagination for very long waitlists, request logging, and metrics.
-
-## How I used AI tools
-
-<!-- Fill this in honestly, in your own words. Example: -->
-I used Claude (Anthropic) as a coding assistant. It helped me plan the design (choosing SQLite with synchronous
-transactions over Postgres row locks), write the first version of the code, the tests and the Postman collection,
-and draft this README. I reviewed every file, ran the tests and the Postman collection myself, and I can explain how
-each part works.
+For the full technical description (endpoints flow, schema, race-condition details, edge cases), see [TECHNICAL.md](TECHNICAL.md).
